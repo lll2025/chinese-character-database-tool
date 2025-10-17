@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>汉字表生成器（按课次）</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body{font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; background:#fbfbfd; color:#111; padding:18px; max-width:980px; margin:0 auto;}
+    h1{font-size:1.4rem; margin:0 0 8px;}
+    p.lead{margin:0 0 14px; color:#444;}
+    textarea{width:100%; min-height:160px; padding:10px; font-size:16px; box-sizing:border-box; border:1px solid #ddd; border-radius:6px; resize:vertical;}
+    .row{display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;}
+    button{background:#2563eb; color:#fff; border:none; padding:8px 12px; border-radius:6px; cursor:pointer;}
+    button.secondary{background:#efefef; color:#111;}
+    button.warn{background:#f97316;}
+    .small{font-size:13px; padding:6px 10px;}
+    table{width:100%; border-collapse:collapse; margin-top:12px; background:#fff; border:1px solid #e6e6e6; border-radius:8px; overflow:hidden;}
+    th,td{padding:8px 10px; border-bottom:1px solid #f0f0f0; text-align:left;}
+    th{background:#fafafa; font-weight:600; color:#333;}
+    tbody tr:nth-child(odd){background:#fff;}
+    .hint{font-size:13px; color:#666; margin-top:8px;}
+    .controls{display:flex; gap:8px; flex-wrap:wrap; margin-top:8px;}
+    .right{margin-left:auto; display:flex; gap:8px;}
+    @media (max-width:640px){ .row{flex-direction:column;} .right{margin-left:0;} }
+  </style>
+  <!-- SheetJS for Excel export -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+  <h1>汉字表生成器（按课次）</h1>
+  <p class="lead">把生词和课次粘贴到下方，每行一条。格式示例：<code>学习, 第1课</code> 或 <code>学习,1</code> 或 <code>学习 1</code>。点击“生成表格”查看并导出。</p>
+
+  <label><strong>输入生词 + 课次（每行一条）</strong></label>
+  <textarea id="inputArea" placeholder="示例：&#10;学习, 第1课&#10;老师,1&#10;学校 第2课"></textarea>
+
+  <div class="row">
+    <div class="controls">
+      <button id="generateBtn">生成表格</button>
+      <button id="clearBtn" class="secondary">清空输入</button>
+      <button id="pasteSample" class="secondary small">填入示例</button>
+      <button id="copyInput" class="secondary small">复制输入到剪贴板</button>
+    </div>
+    <div class="right">
+      <button id="downloadXlsx" class="small">下载 Excel (.xlsx)</button>
+      <button id="downloadCsv" class="small">下载 CSV</button>
+      <button id="copyTable" class="small secondary">复制表格到剪贴板</button>
+    </div>
+  </div>
+
+  <p class="hint">说明：程序会把每个生词拆成单个汉字并记录来源生词与课次。相同汉字若在多个生词或多个课次出现，会分别列出（不会合并）。</p>
+
+  <div id="resultArea"></div>
+
+<script>
+(function(){
+  const input = document.getElementById('inputArea');
+  const gen = document.getElementById('generateBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const pasteSample = document.getElementById('pasteSample');
+  const copyInput = document.getElementById('copyInput');
+  const resultArea = document.getElementById('resultArea');
+  const downloadXlsx = document.getElementById('downloadXlsx');
+  const downloadCsv = document.getElementById('downloadCsv');
+  const copyTable = document.getElementById('copyTable');
+
+  pasteSample.addEventListener('click', ()=> {
+    input.value = "学习, 第1课\n老师, 第1课\n学校, 第2课\n学习生, 2\n中国人, 第3课";
+  });
+
+  clearBtn.addEventListener('click', ()=> {
+    input.value = "";
+  });
+
+  copyInput.addEventListener('click', async ()=> {
+    try {
+      await navigator.clipboard.writeText(input.value);
+      alert('已复制输入到剪贴板');
+    } catch (e) {
+      alert('复制失败：' + e);
+    }
+  });
+
+  function parseLines(rawText){
+    // 返回 [{word, lessonText, lessonNumber, lineIndex}]
+    const lines = rawText.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    const out = [];
+    for (let i=0;i<lines.length;i++){
+      const line = lines[i];
+      // 尝试用逗号或空格分隔
+      let parts = line.split(',');
+      if (parts.length === 1) parts = line.split(/\s+/);
+      if (parts.length === 1){
+        // 如果仍然只有1部分，可能用户只输入了词 — 默认课次为 0
+        const word = parts[0].trim();
+        out.push({word, lessonText: '第0课', lessonNumber:0, lineIndex:i});
+        continue;
+      }
+      // 第一个部分为单词，最后一个部分为课次（允许生词中有空格）
+      const word = parts.slice(0, parts.length-1).join(',').trim();
+      let lessonRaw = parts[parts.length-1].trim();
+      // 尝试提取数字
+      const m = lessonRaw.match(/(\d+)/);
+      let lessonNumber = m ? parseInt(m[1],10) : null;
+      if (lessonNumber === null || isNaN(lessonNumber)) {
+        // 如果不能解析数字，就把整个字符串当作课次文本，尝试提取任何数字
+        lessonNumber = 0;
+      }
+      const lessonText = lessonNumber>0 ? ('第' + lessonNumber + '课') : lessonRaw;
+      out.push({word, lessonText, lessonNumber, lineIndex:i});
+    }
+    return out;
+  }
+
+  function generateRecords(parsed){
+    // records: {lessonNumber, lessonText, char, word, inputOrder}
+    const records = [];
+    // Keep stable order: by lessonNumber asc, then by input line order, then character index
+    parsed.forEach((item, idx)=>{
+      const chars = Array.from(item.word); // by character
+      for (let j=0;j<chars.length;j++){
+        const ch = chars[j];
+        // Skip whitespace in word (if any)
+        if (/\s/.test(ch)) continue;
+        records.push({
+          lessonNumber: item.lessonNumber,
+          lessonText: item.lessonText,
+          char: ch,
+          word: item.word,
+          inputOrder: item.lineIndex,
+          charIndex: j
+        });
+      }
+    });
+    // Sort by lessonNumber asc, then inputOrder asc, then charIndex asc
+    records.sort((a,b)=>{
+      if (a.lessonNumber !== b.lessonNumber) return a.lessonNumber - b.lessonNumber;
+      if (a.inputOrder !== b.inputOrder) return a.inputOrder - b.inputOrder;
+      return a.charIndex - b.charIndex;
+    });
+    return records;
+  }
+
+  function renderTable(records){
+    if (!records.length){
+      resultArea.innerHTML = '<p>（无记录）</p>';
+      return;
+    }
+    let html = '<table id="resultTable"><thead><tr><th style="width:120px">课次</th><th style="width:90px">汉字</th><th>来源生词</th></tr></thead><tbody>';
+    for (const r of records){
+      const lesson = r.lessonNumber > 0 ? ('第' + r.lessonNumber + '课') : r.lessonText;
+      html += `<tr><td>${escapeHtml(lesson)}</td><td>${escapeHtml(r.char)}</td><td>${escapeHtml(r.word)}</td></tr>`;
+    }
+    html += '</tbody></table>';
+    resultArea.innerHTML = html;
+  }
+
+  function escapeHtml(s){
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+
+  gen.addEventListener('click', ()=>{
+    const raw = input.value;
+    const parsed = parseLines(raw);
+    const records = generateRecords(parsed);
+    renderTable(records);
+  });
+
+  // Download CSV
+  downloadCsv.addEventListener('click', ()=>{
+    const table = document.getElementById('resultTable');
+    if (!table){ alert('请先生成表格'); return; }
+    // build CSV
+    const rows = [];
+    const ths = table.querySelectorAll('thead th');
+    const headers = Array.from(ths).map(th => th.innerText.trim());
+    rows.push(headers.join(','));
+    const trs = table.querySelectorAll('tbody tr');
+    trs.forEach(tr=>{
+      const cols = Array.from(tr.querySelectorAll('td')).map(td => {
+        const txt = td.innerText.replace(/"/g,'""');
+        return `"${txt}"`;
+      });
+      rows.push(cols.join(','));
+    });
+    const csv = rows.join('\n');
+    const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '汉字表.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  // Download XLSX via SheetJS
+  downloadXlsx.addEventListener('click', ()=>{
+    const table = document.getElementById('resultTable');
+    if (!table){ alert('请先生成表格'); return; }
+    /* convert table to worksheet */
+    const ws = XLSX.utils.table_to_sheet(table);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, '汉字表');
+    XLSX.writeFile(wb, '汉字表.xlsx');
+  });
+
+  // Copy table to clipboard (as text/html)
+  copyTable.addEventListener('click', async ()=>{
+    const table = document.getElementById('resultTable');
+    if (!table){ alert('请先生成表格'); return; }
+    // Copy as HTML and plain-text fallback
+    const container = document.createElement('div');
+    container.appendChild(table.cloneNode(true));
+    const html = container.innerHTML;
+    // Plain text
+    let plain = '';
+    const trs = table.querySelectorAll('tbody tr');
+    plain += '课次\t汉字\t来源生词\n';
+    trs.forEach(tr=>{
+      const cols = Array.from(tr.querySelectorAll('td')).map(td => td.innerText.trim());
+      plain += cols.join('\t') + '\n';
+    });
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          'text/html': new Blob([html], {type: 'text/html'}),
+          'text/plain': new Blob([plain], {type: 'text/plain'})
+        })
+      ]);
+      alert('已复制表格到剪贴板（可粘贴到 Word/Excel）');
+    } catch (e){
+      // 兼容性降级
+      try {
+        await navigator.clipboard.writeText(plain);
+        alert('已复制为纯文本到剪贴板（部分浏览器不支持复制富文本）');
+      } catch (e2) {
+        alert('复制失败：' + e2);
+      }
+    }
+  });
+
+  // Allow enter key in textarea with Ctrl+Enter to generate
+  input.addEventListener('keydown', (e)=>{
+    if (e.key === 'Enter' && e.ctrlKey) {
+      gen.click();
+    }
+  });
+
+})();
+</script>
+</body>
+</html>
